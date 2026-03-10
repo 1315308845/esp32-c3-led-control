@@ -67,6 +67,8 @@ void board_init(void);
 static void led_task(void *arg);
 
 static void light_control_task(void *pvParameters);
+
+
 #ifdef __cplusplus
 }
 #endif /**< __cplusplus */

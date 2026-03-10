@@ -13,12 +13,12 @@
 #include "esp_log.h"
 #include "board.h"
 
-//新增
+
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
 #include "freertos/task.h"
+#include "freertos/timers.h"
 
-//新增光控灯
 #include "esp_adc/adc_oneshot.h"
 
 static QueueHandle_t led_queue = NULL;
@@ -66,11 +66,20 @@ static TaskHandle_t light_task_handle = NULL;
 
 /*....................................................光敏传感器相关定义end..............................................*/
 
-// ========== 函数声明（新增部分） ==========
+// 按键相关定义
+#define BUTTON_GPIO         GPIO_NUM_5   // 使用 GPIO5
+#define BUTTON_TASK_STACK   2048
+#define BUTTON_TASK_PRIO    5
+#define BUTTON_DEBOUNCE_MS  50           // 去抖动时间 50ms
+static TaskHandle_t button_task_handle = NULL;
+static TimerHandle_t button_debounce_timer = NULL;
 
 
+// ========== 函数声明 ==========
 static esp_err_t light_sensor_init(void);
-
+static void button_timer_callback(TimerHandle_t xTimer);
+static void button_isr_handler(void *arg);
+static void button_init(void);
 
 
 void board_led_operation(uint8_t pin, uint8_t onoff)
@@ -124,6 +133,8 @@ void board_init(void)
                 LIGHT_TASK_PRIORITY, &light_task_handle);
     
     ESP_LOGI("LIGHT", "Auto light control task created");
+    // 新增：初始化按键中断
+    button_init();
 }
 
 
@@ -159,6 +170,39 @@ static esp_err_t light_sensor_init(void)
     return ESP_OK;
 }
 
+//按键初始化函数
+static void button_init(void)
+{
+    // 创建去抖动定时器（一次性，自动重载为 pdFALSE）
+    button_debounce_timer = xTimerCreate("btn_timer",
+                                         pdMS_TO_TICKS(BUTTON_DEBOUNCE_MS),
+                                         pdFALSE, // 一次性
+                                         NULL,
+                                         button_timer_callback);
+    if (button_debounce_timer == NULL) {
+        ESP_LOGE("BUTTON", "Failed to create debounce timer");
+        return;
+    }
+
+    // 配置 GPIO
+    gpio_config_t io_conf = {
+        .pin_bit_mask = (1ULL << BUTTON_GPIO),
+        .mode = GPIO_MODE_INPUT,
+        .pull_up_en = GPIO_PULLUP_ENABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .intr_type = GPIO_INTR_NEGEDGE // 下降沿触发
+    };
+    gpio_config(&io_conf);
+
+    // 安装 GPIO ISR 服务（如果尚未安装）
+    gpio_install_isr_service(0);
+    // 添加中断处理程序
+    gpio_isr_handler_add(BUTTON_GPIO, button_isr_handler, NULL);
+
+    ESP_LOGI("BUTTON", "Button interrupt initialized on GPIO%d", BUTTON_GPIO);
+}
+
+
 static void led_task(void *arg) {
     led_msg_t msg;
     while (1) {
@@ -174,7 +218,9 @@ static void led_task(void *arg) {
                              led_state[i].name, (msg.onoff ? "on" : "off"));
                 } else {
                     gpio_set_level(msg.pin, msg.onoff);
-                    led_state[i].previous = msg.onoff;
+                     for (int j = 0; j < 3; j++) {
+                        led_state[j].previous = msg.onoff;
+                    }
                 }
                 break;
             }
@@ -247,5 +293,46 @@ static void light_control_task(void *pvParameters)
         
         // 等待下一次检查
         vTaskDelay(pdMS_TO_TICKS(LIGHT_CHECK_INTERVAL_MS));
+    }
+}
+
+
+//去抖定时器回调函数
+static void button_timer_callback(TimerHandle_t xTimer)
+{
+    // 读取按键当前电平
+    int level = gpio_get_level(BUTTON_GPIO);
+    if (level == 0) { // 按下状态（低电平）
+        ESP_LOGI("BUTTON", "Button pressed (debounced)");
+
+        // 获取当前 LED 状态（以绿灯为例）
+        uint8_t current_onoff = led_state[1].previous; // 0=关,1=开
+
+        // 构造切换消息
+        led_msg_t msg = {
+            .pin = LED_G,
+            .onoff = !current_onoff
+        };
+
+        // 发送到 LED 队列
+        if (xQueueSend(led_queue, &msg, 0) != pdTRUE) {
+            ESP_LOGE("BUTTON", "Failed to send command");
+        }
+    }
+}
+
+//实现中断服务程序
+static void IRAM_ATTR button_isr_handler(void *arg)
+{
+    BaseType_t xHigherPriorityTaskWoken = pdFALSE;
+
+    // 停止定时器（如果正在运行）
+    xTimerStopFromISR(button_debounce_timer, &xHigherPriorityTaskWoken);
+    // 重新启动定时器
+    xTimerStartFromISR(button_debounce_timer, &xHigherPriorityTaskWoken);
+
+    // 如果需要上下文切换
+    if (xHigherPriorityTaskWoken) {
+        portYIELD_FROM_ISR();
     }
 }
