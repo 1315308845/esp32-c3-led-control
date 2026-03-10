@@ -1,0 +1,16 @@
+# 编译输出
+build/
+
+# 个人配置
+sdkconfig
+sdkconfig.old
+.vscode/
+.devcontainer/
+
+# 依赖锁（可选，如果不想提交）
+dependencies.lock
+
+# 临时文件
+*.swp
+*.swo
+*~
